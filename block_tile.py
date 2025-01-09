@@ -73,7 +73,7 @@ class GridArrangement:
         block_colors.remove(source_color)
         tile_colors = tile_colors.copy()
         tile_colors.remove(target_color)
-        
+
         # Start with all indices
         all_inds = np.arange(n_rows * n_cols)
         # Shuffle and turn into a list
@@ -335,37 +335,41 @@ class SideboardIndexer:
             for target_color in target_colors:
                 self.target_index_per_color[target_color][env_idx] = 1
 
-    def get_source_positions(self, env_idx: Optional[torch.Tensor] = None):
-        # Make an empty position tensor
-        source_positions = torch.zeros_like(
-            self.sideboard.blocks[self.sideboard.block_colors[0]].pose.p
-        )
+    def get_source_poses(self, env_idx: Optional[torch.Tensor] = None):
+        # Make an empty pose tensor
+        raw_example_pose = self.sideboard.blocks[
+            self.sideboard.block_colors[0]
+        ].pose.raw_pose
+        new_raw = torch.empty_like(raw_example_pose)
+        source_poses = ms.Pose(raw_pose=new_raw)
         # Now fill in the positions for each color
         for color in self.sideboard.block_colors:
             color_indexer = self.source_index_per_color[color]
-            color_positions = self.sideboard.blocks[color].pose.p[color_indexer]
-            source_positions[color_indexer] = color_positions
+            color_poses = self.sideboard.blocks[color].pose[color_indexer]
+            source_poses.raw_pose[color_indexer] = color_poses.raw_pose
         # Return the source positions
         if env_idx is None:
-            return source_positions
+            return source_poses
         else:
-            return source_positions[env_idx]
+            return source_poses[env_idx]
 
-    def get_target_positions(self, env_idx: Optional[torch.Tensor] = None):
-        # Make an empty position tensor
-        target_positions = torch.zeros_like(
-            self.sideboard.tiles[self.sideboard.tile_colors[0]].pose.p
-        )
+    def get_target_poses(self, env_idx: Optional[torch.Tensor] = None):
+        # Make an empty pose tensor
+        raw_example_pose = self.sideboard.tiles[
+            self.sideboard.tile_colors[0]
+        ].pose.raw_pose
+        new_raw = torch.empty_like(raw_example_pose)
+        target_poses = ms.Pose(raw_pose=new_raw)
         # Now fill in the positions for each color
         for color in self.sideboard.tile_colors:
             color_indexer = self.target_index_per_color[color]
-            color_positions = self.sideboard.tiles[color].pose.p[color_indexer]
-            target_positions[color_indexer] = color_positions
+            color_poses = self.sideboard.tiles[color].pose[color_indexer]
+            target_poses.raw_pose[color_indexer] = color_poses.raw_pose
         # Return the target positions
         if env_idx is None:
-            return target_positions
+            return target_poses
         else:
-            return target_positions[env_idx]
+            return target_poses[env_idx]
 
 
 @register_env("BlockTile-v0", max_episode_steps=250)
@@ -708,8 +712,8 @@ class BlockTileEnv(BaseEnv):
 
     def evaluate(self):
         # success is achieved when the target cube's xy position on the table is above the center of the target tile
-        source_positions = self.indexer.get_source_positions()
-        target_positions = self.indexer.get_target_positions()
+        source_positions = self.indexer.get_source_poses().p
+        target_positions = self.indexer.get_target_poses().p
 
         # Make a tensor of where the source position is above the target position within an xy margin of 0.25 * grid_spacing
         xy_dist = torch.linalg.norm(
@@ -775,7 +779,7 @@ class BlockTileEnv(BaseEnv):
 
     def get_gripper_error_from_source(self):
         gripper_center = self.get_gripper_center()
-        source_positions = self.indexer.get_source_positions()
+        source_positions = self.indexer.get_source_poses().p
         return gripper_center - source_positions
 
     def check_gripper_on_source(self):
@@ -785,8 +789,8 @@ class BlockTileEnv(BaseEnv):
         return torch.linalg.norm(gripper_to_source_error, dim=-1) < cutoff
 
     def get_source_error_from_target(self):
-        source_positions = self.indexer.get_source_positions()
-        target_positions = self.indexer.get_target_positions()
+        source_positions = self.indexer.get_source_poses().p
+        target_positions = self.indexer.get_target_poses().p
         return source_positions - target_positions
 
     def check_source_low_over_target(self):
@@ -829,7 +833,7 @@ class BlockTileEnv(BaseEnv):
         # Get the gripper center
         gripper_center = self.get_gripper_center()
         # Get the source block position
-        source_positions = self.indexer.get_source_positions()
+        source_positions = self.indexer.get_source_poses().p
 
     def get_expert_action(self):
         # Build all the actions an multiplex them later
