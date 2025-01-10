@@ -1,3 +1,4 @@
+import random
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -5,8 +6,6 @@ import mani_skill as ms
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
-import roma
-import random
 import sapien
 import torch
 import trimesh
@@ -15,6 +14,7 @@ from mani_skill.envs.sapien_env import BaseEnv
 from mani_skill.sensors.camera import CameraConfig
 from mani_skill.utils import common, sapien_utils
 from mani_skill.utils.building import actors
+from mani_skill.utils.geometry import rotation_conversions as ms_rot
 from mani_skill.utils.registration import register_env
 from mani_skill.utils.scene_builder.table import TableSceneBuilder
 from mani_skill.utils.structs import Pose
@@ -42,18 +42,6 @@ class GridArrangement:
 
     source_color: Optional[str] = None
     target_color: Optional[str] = None
-
-    @classmethod
-    def _create_fully_random(
-        cls,
-        n_rows: int,
-        n_cols: int,
-        block_colors: List[str],
-        tile_colors: List[str],
-        n_empty: int = 0,
-        n_tile_only: int = 0,
-    ):
-        """This function creates a random grid arrangement"""
 
     @classmethod
     def _create_random_with_target(
@@ -88,6 +76,8 @@ class GridArrangement:
         tile_inds_remaining = tile_inds_remaining[n_empty:]
         # Remove the empty indices from the block indices as well
         block_inds_remaining = list(set(block_inds_remaining) - set(empty_inds))
+        # Shuffle the block indices again because by casting to a set we lost the order
+        random.shuffle(block_inds_remaining)
 
         # Now slice off block indices for tile-only cells
         tile_only_inds = block_inds_remaining[:n_tile_only]
@@ -323,19 +313,19 @@ class SideboardIndexer:
         source_colors: List[str],
         target_colors: List[str],
     ):
+        # Clear the source and target indices
         for color in self.sideboard.block_colors:
             self.source_index_per_color[color][env_idx] = 0
-            # Now get the envs where the color is the source
-            for source_color in source_colors:
-                self.source_index_per_color[source_color][env_idx] = 1
-
         for color in self.sideboard.tile_colors:
             self.target_index_per_color[color][env_idx] = 0
-            # Now get the envs where the color is the target
-            for target_color in target_colors:
-                self.target_index_per_color[target_color][env_idx] = 1
 
-    def get_source_poses(self, env_idx: Optional[torch.Tensor] = None):
+        # Now set the source and target indices
+        for this_env_idx, source_color in zip(env_idx, source_colors):
+            self.source_index_per_color[source_color][this_env_idx] = 1
+        for this_env_idx, target_color in zip(env_idx, target_colors):
+            self.target_index_per_color[target_color][this_env_idx] = 1
+
+    def get_source_pose(self, env_idx: Optional[torch.Tensor] = None):
         # Make an empty pose tensor
         raw_example_pose = self.sideboard.blocks[
             self.sideboard.block_colors[0]
@@ -353,7 +343,7 @@ class SideboardIndexer:
         else:
             return source_poses[env_idx]
 
-    def get_target_poses(self, env_idx: Optional[torch.Tensor] = None):
+    def get_target_pose(self, env_idx: Optional[torch.Tensor] = None):
         # Make an empty pose tensor
         raw_example_pose = self.sideboard.tiles[
             self.sideboard.tile_colors[0]
@@ -370,6 +360,17 @@ class SideboardIndexer:
             return target_poses
         else:
             return target_poses[env_idx]
+
+
+def compute_rotation_error(pose_1: ms.Pose, pose_2: ms.Pose):
+    inverse_pose_1 = pose_1.inv()
+    relative_pose = inverse_pose_1 * pose_2
+    axis_angle = ms_rot.quaternion_to_axis_angle(relative_pose.q)
+    return torch.norm(axis_angle, dim=-1)
+
+
+def compute_position_error(pose_1: ms.Pose, pose_2: ms.Pose):
+    return torch.norm(pose_1.p - pose_2.p, dim=-1)
 
 
 @register_env("BlockTile-v0", max_episode_steps=250)
@@ -712,8 +713,8 @@ class BlockTileEnv(BaseEnv):
 
     def evaluate(self):
         # success is achieved when the target cube's xy position on the table is above the center of the target tile
-        source_positions = self.indexer.get_source_poses().p
-        target_positions = self.indexer.get_target_poses().p
+        source_positions = self.indexer.get_source_pose().p
+        target_positions = self.indexer.get_target_pose().p
 
         # Make a tensor of where the source position is above the target position within an xy margin of 0.25 * grid_spacing
         xy_dist = torch.linalg.norm(
@@ -770,50 +771,167 @@ class BlockTileEnv(BaseEnv):
 
         return trimesh_boxes
 
-    def get_gripper_center(self):
-        finger_1_p = self.agent.finger1pad_link.pose.p
-        finger_2_p = self.agent.finger2pad_link.pose.p
-        gripper_center = (finger_1_p + finger_2_p) / 2
+    def get_grasp_pose(self) -> ms.Pose:
+        gripper_pose = self.agent.tcp.pose
+        gripper_frame_grasp_pose = ms.Pose.create_from_pq(
+            p=torch.zeros_like(gripper_pose.p),
+            q=torch.zeros_like(gripper_pose.q),
+        )
+        grasp_axis_angle = torch.zeros_like(gripper_pose.p)
+        grasp_axis_angle[..., 0] = np.pi
+        gripper_frame_grasp_pose.q[:] = ms_rot.axis_angle_to_quaternion(
+            grasp_axis_angle
+        )[None]
 
-        return gripper_center
+        world_frame_grasp_pose = gripper_pose * gripper_frame_grasp_pose
+
+        return world_frame_grasp_pose
 
     def get_gripper_error_from_source(self):
-        gripper_center = self.get_gripper_center()
-        source_positions = self.indexer.get_source_poses().p
+        gripper_center = self.get_grasp_pose().p
+        source_positions = self.indexer.get_source_pose().p
         return gripper_center - source_positions
 
     def check_gripper_on_source(self):
         gripper_to_source_error = self.get_gripper_error_from_source()
-        cutoff = self.block_half_size * 2 * 0.75
 
-        return torch.linalg.norm(gripper_to_source_error, dim=-1) < cutoff
+        xy_cutoff = self.block_half_size * 1.25
+        z_upper = self.block_half_size * 0.25
+        z_lower = self.block_half_size * 0.5
 
-    def get_source_error_from_target(self):
-        source_positions = self.indexer.get_source_poses().p
-        target_positions = self.indexer.get_target_poses().p
-        return source_positions - target_positions
+        xy_inside = (
+            torch.linalg.norm(gripper_to_source_error[..., :2], dim=-1) < xy_cutoff
+        )
+        z_error = gripper_to_source_error[..., 2]
+        z_inside = (z_error > z_upper) & (z_error < z_lower)
 
-    def check_source_low_over_target(self):
-        source_to_target_error = self.get_source_error_from_target()
-        z_diff = source_to_target_error[:, 2]
-        xy_error_mag = torch.linalg.norm(source_to_target_error[:, :2], dim=-1)
+        return xy_inside & z_inside
 
-        xy_cutoff = self.grid_spacing * 0.25
-        z_max = self.tile_height * 1.5
+    def check_grasp_rotated_with_source(self):
+        grasp_pose = self.get_grasp_pose()
+        source_pose = self.indexer.get_source_pose()
 
-        return (xy_error_mag < xy_cutoff) & (z_diff > 0) & (z_diff < z_max)
+        rotation_error = compute_rotation_error(grasp_pose, source_pose)
+        rotation_thold = np.pi / 6
 
-    def check_source_above_target(self):
-        source_to_target_error = self.get_source_error_from_target()
-        z_diff = source_to_target_error[:, 2]
+        return rotation_error < rotation_thold
 
-        z_max = self.tile_height * 1.5
+    def check_gripper_above_workspace(self):
+        grasp_position = self.get_grasp_pose().p
+        return grasp_position[..., 2] > 0.1
 
-        return (z_diff > 0) & (z_diff < z_max)
+    def check_ready_to_descend_to_source(self):
+        grasp_pose = self.get_grasp_pose()
+        source_pose = self.indexer.get_source_pose()
+
+        xy_dist = torch.norm(grasp_pose.p[..., :2] - source_pose.p[..., :2], dim=-1)
+        z_err = grasp_pose.p[..., 2] - source_pose.p[..., 2]
+
+        inverse_gripper_rot = grasp_pose.inv().q
+        source_rot = source_pose.q
+        rot_diff = ms_rot.quaternion_multiply(inverse_gripper_rot, source_rot)
+        axis_angle_rot_err = ms_rot.quaternion_to_axis_angle(rot_diff)
+        angle_err = torch.norm(axis_angle_rot_err, dim=-1)
+
+        xy_cutoff = self.block_half_size * 2 * 0.75
+        z_cutoff = self.block_half_size * 2 * 0.75
+        angle_cutoff = np.pi / 6
+
+        within_xy = xy_dist < xy_cutoff
+        within_z = z_err > -z_cutoff
+        within_angle = angle_err < angle_cutoff
+
+        return within_xy & within_z & within_angle
+
+    def check_grasped(self):
+        # Check if it is grasping any block
+        is_grasping_any = torch.stack(
+            [
+                self.agent.is_grasping(block)
+                for block in self.block_tile_sideboard.blocks.values()
+            ],
+            dim=-1,
+        ).any(dim=-1)
+
+        return is_grasping_any
+
+    def check_grasp_over_target(self, xy_margin=0.5):
+        grasp_pose = self.get_grasp_pose()
+        target_pose = self.indexer.get_target_pose()
+
+        xy_dist = torch.norm(grasp_pose.p[..., :2] - target_pose.p[..., :2], dim=-1)
+        xy_cutoff = self.block_half_size * xy_margin
+        z_dist = grasp_pose.p[..., 2] - target_pose.p[..., 2]
+        z_lower = 0.0
+
+        xy_inside = xy_dist < xy_cutoff
+        z_inside = z_dist > z_lower
+
+        return xy_inside & z_inside
+
+    def check_source_over_target(self):
+        source_positions = self.indexer.get_source_pose().p
+        target_positions = self.indexer.get_target_pose().p
+
+        # Make a tensor of where the source position is above the target position within an xy margin of 0.25 * grid_spacing
+        xy_dist = torch.linalg.norm(
+            source_positions[:, :2] - target_positions[:, :2], dim=-1
+        )
+        z_dist = source_positions[:, 2] - target_positions[:, 2]
+        xy_cutoff = 0.9 * self.block_half_size
+        z_lower = 0
+
+        xy_inside = xy_dist < xy_cutoff
+        z_inside = z_dist > z_lower
+        return xy_inside & z_inside
+
+    def grasp_to_pose_action(self, world_frame_goal_pose: ms.Pose):
+        # Get the gripper pose
+        world_frame_grasp_pose = self.get_grasp_pose()
+
+        # Get the pose of the goal in gripper frame
+        grasp_frame_goal_pose = world_frame_grasp_pose.inv() * world_frame_goal_pose
+        # Now rotate that into world frame
+        pure_rotation_world_to_grasp = ms.Pose.create_from_pq(
+            p=torch.zeros_like(world_frame_grasp_pose.p),
+            q=world_frame_grasp_pose.q,
+        )
+        rotate_grasp_to_world = pure_rotation_world_to_grasp.inv()
+        world_frame_grasp_to_goal = rotate_grasp_to_world * grasp_frame_goal_pose
+
+        # Now we need to compute the action which is in axis-angle format
+        axis_angle = ms_rot.quaternion_to_axis_angle(world_frame_grasp_to_goal.q)
+        position_delta = world_frame_grasp_to_goal.p
+
+        # Clamp the position delta to be within 0.025, and the axis angle to be within 0.1
+
+        position_delta_mag = torch.norm(position_delta, dim=-1, keepdim=True)
+        axis_angle_mag = torch.norm(axis_angle, dim=-1, keepdim=True)
+
+        position_delta_unit = position_delta / (position_delta_mag + 1e-3)
+        axis_angle_unit = axis_angle / (axis_angle_mag + 1e-3)
+
+        position_delta_clamped_mag = torch.clamp(position_delta_mag, max=0.1)
+        axis_angle_clamped_mag = torch.clamp(axis_angle_mag, max=0.1)
+
+        position_delta_clamped = position_delta_unit * position_delta_clamped_mag
+        axis_angle_clamped = axis_angle_unit * axis_angle_clamped_mag
+
+        action = torch.empty(
+            self.block_tile_sideboard.num_envs,
+            7,
+            dtype=position_delta.dtype,
+            device=position_delta.device,
+        )
+        action[:, :3] = position_delta_clamped
+        action[:, 3:6] = -axis_angle_clamped
+        action[:, 6] = 0
+
+        return action
 
     def compute_stage_0_action(self):
         # if the gripper is not above the workspace, move it up
-        gripper_center = self.get_gripper_center()
+        gripper_center = self.get_grasp_pose().p
         target_z = 0.5
         # Clamp so that it doesn't go down (stage 0 is to move up)
         z_error = torch.clamp(target_z - gripper_center[..., 2], min=0)
@@ -825,18 +943,189 @@ class BlockTileEnv(BaseEnv):
             device=gripper_center.device,
         )
 
+        action[:, 2] = z_error
+        action[:, 6] = 1
+
         return action
 
     def compute_stage_1_action(self):
-        # Stage 1 is to rotate the gripper and move it above the source block
+        # Get the source block pose
+        world_frame_goal_pose = self.indexer.get_source_pose()
+        # Add z height to the source block so that the gripper hovers above it
+        world_frame_goal_pose.p[..., 2] += 0.25
 
-        # Get the gripper center
-        gripper_center = self.get_gripper_center()
-        # Get the source block position
-        source_positions = self.indexer.get_source_poses().p
+        action = self.grasp_to_pose_action(world_frame_goal_pose)
+        action[:, 6] = 1
+
+        return action
+
+    def compute_stage_2_action(self):
+        """Stage 2 is to move the gripper onto the source block"""
+        # Get the target tile pose
+        world_frame_goal_pose = self.indexer.get_source_pose()
+
+        action = self.grasp_to_pose_action(world_frame_goal_pose)
+        action[:, 6] = 1
+
+        return action
+
+    def compute_stage_3_action(self):
+        """Stage 3 is to close the gripper onto the source block"""
+        action = torch.zeros(
+            self.block_tile_sideboard.num_envs,
+            7,
+            dtype=torch.float32,
+            device=self.device,
+        )
+        action[:, 6] = -1
+
+        return action
+
+    def compute_stage_4_action(self):
+        """Stage 4 is to lift up the gripper along the z axis while clenching the gripper"""
+        # Build an empty action
+        action = torch.zeros(
+            self.block_tile_sideboard.num_envs,
+            7,
+            dtype=torch.float32,
+            device=self.device,
+        )
+
+        # Set the z axis to move up
+        action[:, 2] = 0.1
+        # Set the gripper to close
+        action[:, 6] = -1
+
+        return action
+
+    def compute_stage_5_action(self):
+        """Stage 5 is to move the gripper to a pregrasp position above the target tile"""
+        # Get the target tile pose
+        world_frame_goal_pose = self.indexer.get_target_pose()
+        # Add z height to the source block so that the gripper hovers above it
+        world_frame_goal_pose.p[..., 2] += 0.25
+
+        action = self.grasp_to_pose_action(world_frame_goal_pose)
+        action[:, 6] = -1
+
+        return action
+
+    def compute_stage_6_action(self):
+        """Stage 6 is to move the gripper down to the target tile"""
+        # Get the target tile pose
+        world_frame_goal_pose = self.indexer.get_target_pose()
+        # Add to the z height so that the gripper is above the target tile
+        world_frame_goal_pose.p[..., 2] += (
+            self.block_half_size + self.tile_height / 2 + 0.01
+        )
+
+        action = self.grasp_to_pose_action(world_frame_goal_pose)
+        action[:, 6] = -1
+
+        return action
+
+    def compute_stage_7_action(self):
+        """Stage 7 is to open the gripper onto the target tile"""
+        action = torch.zeros(
+            self.block_tile_sideboard.num_envs,
+            7,
+            dtype=torch.float32,
+            device=self.device,
+        )
+        action[:, 6] = 1
+
+        return action
+
+    def compute_stage_8_action(self):
+        """Stage 8 is to move the gripper up along the z axis while opening the gripper"""
+        # Build an empty action
+        action = torch.zeros(
+            self.block_tile_sideboard.num_envs,
+            7,
+            dtype=torch.float32,
+            device=self.device,
+        )
+
+        # Set the z axis to move up
+        action[:, 2] = 0.1
+        # Set the gripper to open
+        action[:, 6] = 1
+
+        return action
+
+    def compute_null_action(self):
+        result = torch.zeros(
+            self.block_tile_sideboard.num_envs,
+            7,
+            dtype=torch.float32,
+            device=self.device,
+        )
+
+        return result
 
     def get_expert_action(self):
         # Build all the actions an multiplex them later
 
-        # Stage 0 is to move the gripper up above the workspace
-        stage_0_action = self.compute_stage_0_action()
+        action_list = [
+            self.compute_stage_0_action(),  # Stage 0 is to move up
+            self.compute_stage_1_action(),  # Stage 1 is to rotate and move above the source block
+            self.compute_stage_2_action(),  # Stage 2 is to move onto the source block
+            self.compute_stage_3_action(),  # Stage 3 is to close the gripper
+            self.compute_stage_4_action(),  # Stage 4 is to lift up the gripper with the block
+            self.compute_stage_5_action(),  # Stage 5 is to move to a preplace position
+            self.compute_stage_6_action(),  # Stage 6 is to move down to the target tile
+            self.compute_stage_7_action(),  # Stage 7 is to release the block
+            self.compute_stage_8_action(),  # Stage 8 is to lift the gripper
+            self.compute_null_action(),  # Null action
+        ]
+        action_stack = torch.stack(action_list, dim=0)
+
+        # Now we need to decide which action to take
+        # First check if the gripper is above the workspace
+        gripper_above_workspace = self.check_gripper_above_workspace()
+        gripper_in_pregrasp = self.check_ready_to_descend_to_source()
+        gripper_on_source = self.check_gripper_on_source()
+        gripper_is_grasping = self.check_grasped()
+        grasp_precise_over_target = self.check_grasp_over_target()
+
+        source_over_target = self.check_source_over_target()
+        source_low = self.indexer.get_source_pose().p[..., 2] < 0.05
+
+        # If the gripper is above the target and rotated, then we need stage 2
+        stages = torch.zeros(
+            self.block_tile_sideboard.num_envs,
+            len(action_list),
+            dtype=torch.int32,
+            device=self.device,
+        )
+
+        # Stage 0 (move up) is valid always
+        stages[:, 0] = 1
+        # Stage 1 (go to pre grasp) is valid when the gripper is above the workspace
+        stages[:, 1] = gripper_above_workspace * 2
+        # Stage 2 (descend to source) is valid when the gripper is above the source
+        stages[:, 2] = gripper_in_pregrasp * 3
+        # Stage 3 (grasp source) is valid when the gripper is on the source
+        stages[:, 3] = gripper_on_source * 4
+        # Stage 4 (lift source) is valid when the gripper is on the source and closed
+        stages[:, 4] = gripper_on_source * gripper_is_grasping * 5
+        # Stage 5 (move to preplace) is valid when the source is above the workspace and the gripper is closed
+        stages[:, 5] = ~source_low * gripper_is_grasping * 6
+        # Stage 6 (descend to target) is valid when the gripper is above the target
+        stages[:, 6] = grasp_precise_over_target * ~source_low * gripper_is_grasping * 7
+        # Stage 7 (release) is valid when the source is low over the target and the gripper is closed
+        stages[:, 7] = grasp_precise_over_target * gripper_is_grasping * source_low * 8
+        # Stage 8 (lift gripper) is valid when the source is low over the target and the gripper is open
+        stages[:, 8] = source_over_target * ~gripper_is_grasping * source_low * 9
+        # Stage 9 (null action) is valid when the source is low over the target and the gripper is above the workspace
+        stages[:, 9] = source_over_target * gripper_above_workspace * source_low * 10
+
+        # Now we need to multiplex the actions, find the highest stage that is valid for each env
+        # To do this we flip the last axis of the stages tensor and find the first 1
+        highest_valid = torch.argmax(
+            stages,
+            dim=-1,
+        )
+        actions = action_stack[highest_valid, torch.arange(len(highest_valid))]
+
+        return actions
