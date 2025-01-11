@@ -855,7 +855,7 @@ class BlockTileEnv(BaseEnv):
 
         return is_grasping_any
 
-    def check_grasp_over_target(self, xy_margin=0.5):
+    def check_grasp_over_target(self, xy_margin=1.0):
         grasp_pose = self.get_grasp_pose()
         target_pose = self.indexer.get_target_pose()
 
@@ -869,7 +869,7 @@ class BlockTileEnv(BaseEnv):
 
         return xy_inside & z_inside
 
-    def check_source_over_target(self):
+    def check_source_over_target(self, xy_margin=0.4):
         source_positions = self.indexer.get_source_pose().p
         target_positions = self.indexer.get_target_pose().p
 
@@ -878,30 +878,43 @@ class BlockTileEnv(BaseEnv):
             source_positions[:, :2] - target_positions[:, :2], dim=-1
         )
         z_dist = source_positions[:, 2] - target_positions[:, 2]
-        xy_cutoff = 0.9 * self.block_half_size
+        xy_cutoff = xy_margin * 2 * self.block_half_size
         z_lower = 0
 
         xy_inside = xy_dist < xy_cutoff
         z_inside = z_dist > z_lower
         return xy_inside & z_inside
 
-    def grasp_to_pose_action(self, world_frame_goal_pose: ms.Pose):
-        # Get the gripper pose
-        world_frame_grasp_pose = self.get_grasp_pose()
+    def check_gripper_moving_slowly(self, max_speed=0.01):
+        gripper_vel = self.agent.tcp.linear_velocity
+        gripper_speed = torch.norm(gripper_vel, dim=-1)
+        return gripper_speed < max_speed
 
+    def check_gripper_slow_xy(self, max_speed=0.01):
+        gripper_vel = self.agent.tcp.linear_velocity
+        gripper_speed = torch.norm(gripper_vel[..., :2], dim=-1)
+        return gripper_speed < max_speed
+
+    def pose_to_pose_action(
+        self,
+        world_frame_current_pose: ms.Pose,
+        world_frame_goal_pose: ms.Pose,
+        max_translation=0.1,
+        max_rotation=0.1,
+    ):
         # Get the pose of the goal in gripper frame
-        grasp_frame_goal_pose = world_frame_grasp_pose.inv() * world_frame_goal_pose
+        current_frame_goal_pose = world_frame_current_pose.inv() * world_frame_goal_pose
         # Now rotate that into world frame
-        pure_rotation_world_to_grasp = ms.Pose.create_from_pq(
-            p=torch.zeros_like(world_frame_grasp_pose.p),
-            q=world_frame_grasp_pose.q,
+        pure_rotation_world_to_current = ms.Pose.create_from_pq(
+            p=torch.zeros_like(world_frame_current_pose.p),
+            q=world_frame_current_pose.q,
         )
-        rotate_grasp_to_world = pure_rotation_world_to_grasp.inv()
-        world_frame_grasp_to_goal = rotate_grasp_to_world * grasp_frame_goal_pose
+        rotate_current_to_world = pure_rotation_world_to_current.inv()
+        world_frame_current_to_goal = rotate_current_to_world * current_frame_goal_pose
 
         # Now we need to compute the action which is in axis-angle format
-        axis_angle = ms_rot.quaternion_to_axis_angle(world_frame_grasp_to_goal.q)
-        position_delta = world_frame_grasp_to_goal.p
+        axis_angle = ms_rot.quaternion_to_axis_angle(world_frame_current_to_goal.q)
+        position_delta = world_frame_current_to_goal.p
 
         # Clamp the position delta to be within 0.025, and the axis angle to be within 0.1
 
@@ -911,8 +924,10 @@ class BlockTileEnv(BaseEnv):
         position_delta_unit = position_delta / (position_delta_mag + 1e-3)
         axis_angle_unit = axis_angle / (axis_angle_mag + 1e-3)
 
-        position_delta_clamped_mag = torch.clamp(position_delta_mag, max=0.1)
-        axis_angle_clamped_mag = torch.clamp(axis_angle_mag, max=0.1)
+        position_delta_clamped_mag = torch.clamp(
+            position_delta_mag, max=max_translation
+        )
+        axis_angle_clamped_mag = torch.clamp(axis_angle_mag, max=max_rotation)
 
         position_delta_clamped = position_delta_unit * position_delta_clamped_mag
         axis_angle_clamped = axis_angle_unit * axis_angle_clamped_mag
@@ -924,8 +939,23 @@ class BlockTileEnv(BaseEnv):
             device=position_delta.device,
         )
         action[:, :3] = position_delta_clamped
-        action[:, 3:6] = -axis_angle_clamped
+        action[:, 3:6] = -axis_angle_clamped  # Rotations are negated for some reason
         action[:, 6] = 0
+
+        return action
+
+    def grasp_to_pose_action(
+        self, world_frame_goal_pose: ms.Pose, max_translation=0.1, max_rotation=0.1
+    ):
+        # Get the gripper pose
+        world_frame_grasp_pose = self.get_grasp_pose()
+
+        action = self.pose_to_pose_action(
+            world_frame_grasp_pose,
+            world_frame_goal_pose,
+            max_translation,
+            max_rotation,
+        )
 
         return action
 
@@ -955,7 +985,7 @@ class BlockTileEnv(BaseEnv):
         world_frame_goal_pose.p[..., 2] += 0.25
 
         action = self.grasp_to_pose_action(world_frame_goal_pose)
-        action[:, 6] = 1
+        action[:, 6] = 0.5
 
         return action
 
@@ -965,7 +995,7 @@ class BlockTileEnv(BaseEnv):
         world_frame_goal_pose = self.indexer.get_source_pose()
 
         action = self.grasp_to_pose_action(world_frame_goal_pose)
-        action[:, 6] = 1
+        action[:, 6] = 0.5
 
         return action
 
@@ -1002,24 +1032,32 @@ class BlockTileEnv(BaseEnv):
         """Stage 5 is to move the gripper to a pregrasp position above the target tile"""
         # Get the target tile pose
         world_frame_goal_pose = self.indexer.get_target_pose()
+        world_frame_source_pose = self.indexer.get_source_pose()
         # Add z height to the source block so that the gripper hovers above it
-        world_frame_goal_pose.p[..., 2] += 0.25
+        world_frame_goal_pose.p[..., 2] += 0.15
 
-        action = self.grasp_to_pose_action(world_frame_goal_pose)
+        action = self.pose_to_pose_action(
+            world_frame_source_pose, world_frame_goal_pose, max_translation=0.1
+        )
         action[:, 6] = -1
 
         return action
 
     def compute_stage_6_action(self):
-        """Stage 6 is to move the gripper down to the target tile"""
+        """Stage 6 is to move the gripper down to the target tile slowly"""
         # Get the target tile pose
         world_frame_goal_pose = self.indexer.get_target_pose()
-        # Add to the z height so that the gripper is above the target tile
+        # Add to the z height so that the block is above the target tile
         world_frame_goal_pose.p[..., 2] += (
             self.block_half_size + self.tile_height / 2 + 0.01
         )
+        # Add to the y (idk why)
+        world_frame_goal_pose.p[..., 1] += 0.01
+        world_frame_source_pose = self.indexer.get_source_pose()
 
-        action = self.grasp_to_pose_action(world_frame_goal_pose)
+        action = self.pose_to_pose_action(
+            world_frame_source_pose, world_frame_goal_pose, max_translation=0.1
+        )
         action[:, 6] = -1
 
         return action
@@ -1063,7 +1101,7 @@ class BlockTileEnv(BaseEnv):
 
         return result
 
-    def get_expert_action(self):
+    def get_expert_action(self, state=None):
         # Build all the actions an multiplex them later
 
         action_list = [
@@ -1080,18 +1118,30 @@ class BlockTileEnv(BaseEnv):
         ]
         action_stack = torch.stack(action_list, dim=0)
 
+        if state is None:
+            state = torch.zeros(
+                self.block_tile_sideboard.num_envs,
+                dtype=torch.int,
+                device=self.device,
+            )
+        else:
+            state = state.clone()
+
         # Now we need to decide which action to take
         # First check if the gripper is above the workspace
         gripper_above_workspace = self.check_gripper_above_workspace()
         gripper_in_pregrasp = self.check_ready_to_descend_to_source()
         gripper_on_source = self.check_gripper_on_source()
-        gripper_is_grasping = self.check_grasped()
-        grasp_precise_over_target = self.check_grasp_over_target()
+        grasp_over_target = self.check_grasp_over_target()
+        is_grasping = self.check_grasped()
 
-        source_over_target = self.check_source_over_target()
-        source_low = self.indexer.get_source_pose().p[..., 2] < 0.05
+        source_over_target = self.check_source_over_target(xy_margin=0.2)
+        source_low = self.indexer.get_source_pose().p[..., 2] < (
+            self.tile_height + self.block_half_size + 0.01
+        )
+        source_high = self.indexer.get_source_pose().p[..., 2] > 0.1
+        grasp_slow = self.check_gripper_moving_slowly()
 
-        # If the gripper is above the target and rotated, then we need stage 2
         stages = torch.zeros(
             self.block_tile_sideboard.num_envs,
             len(action_list),
@@ -1099,33 +1149,56 @@ class BlockTileEnv(BaseEnv):
             device=self.device,
         )
 
-        # Stage 0 (move up) is valid always
-        stages[:, 0] = 1
-        # Stage 1 (go to pre grasp) is valid when the gripper is above the workspace
-        stages[:, 1] = gripper_above_workspace * 2
-        # Stage 2 (descend to source) is valid when the gripper is above the source
-        stages[:, 2] = gripper_in_pregrasp * 3
-        # Stage 3 (grasp source) is valid when the gripper is on the source
-        stages[:, 3] = gripper_on_source * 4
-        # Stage 4 (lift source) is valid when the gripper is on the source and closed
-        stages[:, 4] = gripper_on_source * gripper_is_grasping * 5
-        # Stage 5 (move to preplace) is valid when the source is above the workspace and the gripper is closed
-        stages[:, 5] = ~source_low * gripper_is_grasping * 6
-        # Stage 6 (descend to target) is valid when the gripper is above the target
-        stages[:, 6] = grasp_precise_over_target * ~source_low * gripper_is_grasping * 7
-        # Stage 7 (release) is valid when the source is low over the target and the gripper is closed
-        stages[:, 7] = grasp_precise_over_target * gripper_is_grasping * source_low * 8
-        # Stage 8 (lift gripper) is valid when the source is low over the target and the gripper is open
-        stages[:, 8] = source_over_target * ~gripper_is_grasping * source_low * 9
-        # Stage 9 (null action) is valid when the source is low over the target and the gripper is above the workspace
-        stages[:, 9] = source_over_target * gripper_above_workspace * source_low * 10
+        has_grasped = state >= 4
+        has_arrived_at_target = state >= 7
+        has_placed = state >= 8
+
+        # Go through state backwards to advance every stage that is done
+        advance_to_9 = (has_placed * gripper_above_workspace) & (state == 8)
+        state[advance_to_9] = 9  # Null action
+        advance_to_8 = ~gripper_above_workspace & (state == 7)
+        state[advance_to_8] = 8  # Retract gripper
+        advance_to_7 = source_low & source_over_target & (state == 6)
+        state[advance_to_7] = 7  # Release
+        advance_to_6 = grasp_over_target & (state == 5)
+        state[advance_to_6] = 6  # Descend to target
+        advance_to_5 = source_high & (state == 4)
+        state[advance_to_5] = 5  # Move to preplace
+        advance_to_4 = is_grasping & (state == 3)
+        state[advance_to_4] = 4  # Lift source
+        advance_to_3 = gripper_on_source & (state == 2)
+        state[advance_to_3] = 3  # Grasp source
+        advance_to_2 = gripper_in_pregrasp & (state == 1)
+        state[advance_to_2] = 2  # Descend to source
+        advance_to_1 = gripper_above_workspace & (state == 0)
+        state[advance_to_1] = 1  # Go to pregrasp
+        # Stage 0 (move up) is the first so it doesn't need to be advanced to
+
+        # # Stage 0 (move up) is valid always
+        # stages[:, 0] = 1
+        # # Stage 1 (go to pre grasp) is valid when the gripper is above the workspace
+        # stages[:, 1] = gripper_above_workspace * 2
+        # # Stage 2 (descend to source) is valid when the gripper is above the source
+        # stages[:, 2] = gripper_in_pregrasp * 3
+        # # Stage 3 (grasp source) is valid when the gripper is on the source
+        # stages[:, 3] = gripper_on_source * 4
+        # # Stage 4 (lift source) is valid when the gripper is on the source and closed
+        # stages[:, 4] = has_grasped * 5
+        # # Stage 5 (move to preplace) is valid when the source is above the workspace and the gripper is closed
+        # stages[:, 5] = source_high * has_grasped * 6
+        # # Stage 6 (descend to target) is valid when the gripper is above the target
+        # stages[:, 6] = (grasp_over_target | has_arrived_at_target) * has_grasped * 7
+        # # Stage 7 (release) is valid when the source is low over the target and the gripper is closed
+        # stages[:, 7] = (
+        #     (has_arrived_at_target * source_low * source_over_target) | has_placed
+        # ) * 8
+        # # Stage 8 (lift gripper) is valid when the source is low over the target and the gripper is open
+        # stages[:, 8] = has_placed * 9
+        # # Stage 9 (null action) is valid when the source is low over the target and the gripper is above the workspace
+        # stages[:, 9] = has_placed * gripper_above_workspace * 10
 
         # Now we need to multiplex the actions, find the highest stage that is valid for each env
         # To do this we flip the last axis of the stages tensor and find the first 1
-        highest_valid = torch.argmax(
-            stages,
-            dim=-1,
-        )
-        actions = action_stack[highest_valid, torch.arange(len(highest_valid))]
+        actions = action_stack[state, torch.arange(len(state))]
 
-        return actions
+        return actions, state
