@@ -373,7 +373,7 @@ def compute_position_error(pose_1: ms.Pose, pose_2: ms.Pose):
     return torch.norm(pose_1.p - pose_2.p, dim=-1)
 
 
-@register_env("BlockTile-v0", max_episode_steps=250)
+@register_env("BlockTile-v0", max_episode_steps=512)
 class BlockTileEnv(BaseEnv):
 
     SUPPORTED_ROBOTS = ["panda"]
@@ -464,6 +464,19 @@ class BlockTileEnv(BaseEnv):
 
         self.indexer = SideboardIndexer(self.block_tile_sideboard)
 
+    def get_language_instruction(self, env_idx: Optional[Iterable[int]] = None):
+        if env_idx is None:
+            env_idx = range(self.block_tile_sideboard.num_envs)
+        elif isinstance(env_idx, torch.Tensor):
+            env_idx = env_idx.tolist()
+
+        result = [
+            f"Place the {self.source_color[int(i)]} block on the {self.target_color[int(i)]} tile."
+            for i in env_idx
+        ]
+
+        return result
+
     def get_all_nominal_grid_xy(self):
         """This function returns xys for the grid"""
         grid_width = self.grid_spacing * (self.n_cols - 1)
@@ -478,7 +491,7 @@ class BlockTileEnv(BaseEnv):
     def get_all_nominal_tile_xyz(self):
         """This function returns xyzs for the tiles in the grid"""
         xs, ys = self.get_all_nominal_grid_xy()
-        zs = torch.ones_like(xs) * self.tile_height / 2
+        zs = torch.ones_like(xs) * self.tile_height / 2 + 0.001
 
         # Create a tensor of size [n_rows, n_cols, 3] with the x, y, z positions of the tiles
         tile_xyzs = torch.stack([xs, ys, zs], dim=-1)
@@ -488,7 +501,7 @@ class BlockTileEnv(BaseEnv):
     def get_all_nominal_block_xyz(self):
         """This function returns xyzs for the blocks in the grid"""
         xs, ys = self.get_all_nominal_grid_xy()
-        zs = torch.ones_like(xs) * (self.tile_height + self.block_half_size)
+        zs = torch.ones_like(xs) * (self.tile_height + self.block_half_size) + 0.002
 
         # Create a tensor of size [n_rows, n_cols, 3] with the x, y, z positions of the blocks
         block_xyzs = torch.stack([xs, ys, zs], dim=-1)
@@ -503,16 +516,16 @@ class BlockTileEnv(BaseEnv):
         xyz_noise = (
             torch.randn(batch_size, *nom_xyzs.shape)
             * self.grid_spacing
-            / 25
+            / 50
             * torch.tensor([1, 1, 0])
         )
         # Clamp the noise to be within a third of a grid spacing
         xyz_noise_clamped = torch.clamp(
-            xyz_noise, -self.grid_spacing / 25, self.grid_spacing / 25
+            xyz_noise, -self.grid_spacing / 50, self.grid_spacing / 50
         )
         noised_xyzs = nom_xyzs[None] + xyz_noise_clamped
 
-        pm_angle = np.pi / 12  # 30 degrees
+        pm_angle = np.pi / 24  # 30 degrees
         z_rot_noise = torch.randn(batch_size, self.n_rows, self.n_cols) * pm_angle
         # Clamp the noise to be within +- 30 degrees
         half_z_rot_noise_clamped = torch.clamp(z_rot_noise, -pm_angle, pm_angle) / 2
@@ -541,16 +554,16 @@ class BlockTileEnv(BaseEnv):
         xyz_noise = (
             torch.randn(batch_size, *nom_xyzs.shape)
             * self.grid_spacing
-            / 20
+            / 40
             * torch.tensor([1, 1, 0])
         )
         # Clamp the noise to be within a half of a grid spacing
         xyz_noise_clamped = torch.clamp(
-            xyz_noise, -self.grid_spacing / 20, self.grid_spacing / 20
+            xyz_noise, -self.grid_spacing / 40, self.grid_spacing / 40
         )
         noised_xyzs = nom_xyzs[None] + xyz_noise_clamped
 
-        pm_angle = np.pi / 12  # 30 degrees
+        pm_angle = np.pi / 24  # 30 degrees
         z_rot_noise = torch.randn(batch_size, self.n_rows, self.n_cols) * pm_angle / 2
         # Clamp the noise to be within +- 30 degrees
         half_z_rot_noise_clamped = torch.clamp(z_rot_noise, -pm_angle, pm_angle) / 2
@@ -677,38 +690,46 @@ class BlockTileEnv(BaseEnv):
 
     @property
     def _default_sensor_configs(self):
-        # registers one 128x128 camera looking at the robot, cube, and target
-        # a smaller sized camera will be lower quality, but render faster
-        base_cam_pose = sapien_utils.look_at(eye=[0.3, 0, 0.5], target=[0, 0, 0])
+        base_cam_pose = sapien_utils.look_at(eye=[0.3, 0.2, 0.3], target=[0, 0, 0])
         base_cam = CameraConfig(
             "base_camera",
             pose=base_cam_pose,
-            width=128,
-            height=128,
+            width=224,
+            height=224,
             fov=np.pi / 2,
             near=0.01,
             far=100,
+            # shader_pack="rt",
         )
 
-        side_cam_pose = sapien_utils.look_at(eye=[0.0, 0.3, 0.4], target=[0, 0, 0.2])
-        side_cam = CameraConfig(
-            "side_camera",
-            pose=side_cam_pose,
-            width=128,
-            height=128,
-            fov=np.pi / 2,
-            near=0.01,
-            far=100,
-        )
+        return base_cam
 
-        return [base_cam, side_cam]
+        # side_cam_pose = sapien_utils.look_at(eye=[0.0, 0.3, 0.4], target=[0, 0, 0.2])
+        # side_cam = CameraConfig(
+        #     "side_camera",
+        #     pose=side_cam_pose,
+        #     width=128,
+        #     height=128,
+        #     fov=np.pi / 2,
+        #     near=0.01,
+        #     far=100,
+        # )
+
+        # return [base_cam, side_cam]
 
     @property
     def _default_human_render_camera_configs(self):
         # registers a more high-definition (512x512) camera used just for rendering when render_mode="rgb_array" or calling env.render_rgb_array()
         pose = sapien_utils.look_at([0.6, 0.0, 0.6], [0.0, 0.0, 0.2])
         return CameraConfig(
-            "render_camera", pose=pose, width=512, height=512, fov=1, near=0.01, far=100
+            "render_camera",
+            pose=pose,
+            width=512,
+            height=512,
+            fov=1,
+            near=0.01,
+            far=100,
+            # shader_pack="rt",
         )
 
     def evaluate(self):
@@ -716,16 +737,30 @@ class BlockTileEnv(BaseEnv):
         source_positions = self.indexer.get_source_pose().p
         target_positions = self.indexer.get_target_pose().p
 
+        gripper_positions = self.get_grasp_pose().p
+
         # Make a tensor of where the source position is above the target position within an xy margin of 0.25 * grid_spacing
+        xy_cutoff = 0.25 * self.grid_spacing
+        z_lower = self.tile_height
+        z_upper = self.tile_height + self.block_half_size + 0.1 * self.block_half_size
+
         xy_dist = torch.linalg.norm(
             source_positions[:, :2] - target_positions[:, :2], dim=-1
         )
         z_dist = source_positions[:, 2] - target_positions[:, 2]
-        success = (xy_dist < 0.25 * self.grid_spacing) & (z_dist > 0)
+
+        xy_inside = xy_dist < xy_cutoff
+        z_inside = (z_dist > z_lower) & (z_dist < z_upper)
+
+        grasp_high = gripper_positions[:, 2] > 0.15
 
         return {
-            "success": success,
+            "success": xy_inside & z_inside & grasp_high,
         }
+
+    # def compute_sparse_reward(self, obs, action, info):
+    #     # Constant negative reward for each step to encourage quick completion sparse style
+    #     return -1 * torch.ones_like(super().compute_sparse_reward(obs, action, info))
 
     def get_source_obss(self):
         trimesh_boxes = []
@@ -1140,6 +1175,7 @@ class BlockTileEnv(BaseEnv):
             self.tile_height + self.block_half_size + 0.01
         )
         source_high = self.indexer.get_source_pose().p[..., 2] > 0.1
+        gripper_high = self.get_grasp_pose().p[..., 2] > 0.2
         grasp_slow = self.check_gripper_moving_slowly()
 
         stages = torch.zeros(
@@ -1154,7 +1190,7 @@ class BlockTileEnv(BaseEnv):
         has_placed = state >= 8
 
         # Go through state backwards to advance every stage that is done
-        advance_to_9 = (has_placed * gripper_above_workspace) & (state == 8)
+        advance_to_9 = (has_placed * gripper_high) & (state == 8)
         state[advance_to_9] = 9  # Null action
         advance_to_8 = ~gripper_above_workspace & (state == 7)
         state[advance_to_8] = 8  # Retract gripper
@@ -1172,30 +1208,6 @@ class BlockTileEnv(BaseEnv):
         state[advance_to_2] = 2  # Descend to source
         advance_to_1 = gripper_above_workspace & (state == 0)
         state[advance_to_1] = 1  # Go to pregrasp
-        # Stage 0 (move up) is the first so it doesn't need to be advanced to
-
-        # # Stage 0 (move up) is valid always
-        # stages[:, 0] = 1
-        # # Stage 1 (go to pre grasp) is valid when the gripper is above the workspace
-        # stages[:, 1] = gripper_above_workspace * 2
-        # # Stage 2 (descend to source) is valid when the gripper is above the source
-        # stages[:, 2] = gripper_in_pregrasp * 3
-        # # Stage 3 (grasp source) is valid when the gripper is on the source
-        # stages[:, 3] = gripper_on_source * 4
-        # # Stage 4 (lift source) is valid when the gripper is on the source and closed
-        # stages[:, 4] = has_grasped * 5
-        # # Stage 5 (move to preplace) is valid when the source is above the workspace and the gripper is closed
-        # stages[:, 5] = source_high * has_grasped * 6
-        # # Stage 6 (descend to target) is valid when the gripper is above the target
-        # stages[:, 6] = (grasp_over_target | has_arrived_at_target) * has_grasped * 7
-        # # Stage 7 (release) is valid when the source is low over the target and the gripper is closed
-        # stages[:, 7] = (
-        #     (has_arrived_at_target * source_low * source_over_target) | has_placed
-        # ) * 8
-        # # Stage 8 (lift gripper) is valid when the source is low over the target and the gripper is open
-        # stages[:, 8] = has_placed * 9
-        # # Stage 9 (null action) is valid when the source is low over the target and the gripper is above the workspace
-        # stages[:, 9] = has_placed * gripper_above_workspace * 10
 
         # Now we need to multiplex the actions, find the highest stage that is valid for each env
         # To do this we flip the last axis of the stages tensor and find the first 1
