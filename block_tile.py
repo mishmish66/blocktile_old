@@ -24,6 +24,7 @@ from distinct_colors import color_dict, color_map
 GRIPPER_OPEN = 0.5
 GRIPPER_CLOSE = -1.0
 
+
 def get_colors(n):
     # Get the smallest list of colors with more than n colors
     color_counts = color_dict.keys()
@@ -379,6 +380,8 @@ def compute_position_error(pose_1: ms.Pose, pose_2: ms.Pose):
 class BlockTileEnv(BaseEnv):
 
     SUPPORTED_ROBOTS = ["panda"]
+    SUPPORTED_OBS_MODES = ["rgb"]
+    SUPPORTED_REWARD_MODES = ["sparse", "none"]
 
     agent: Panda
 
@@ -473,7 +476,7 @@ class BlockTileEnv(BaseEnv):
             env_idx = env_idx.tolist()
 
         result = [
-            f"Place the {self.source_color[int(i)]} block on the {self.target_color[int(i)]} tile."
+            f"place the {self.source_color[int(i)]} block on the {self.target_color[int(i)]} tile."
             for i in env_idx
         ]
 
@@ -481,9 +484,11 @@ class BlockTileEnv(BaseEnv):
 
     def get_all_nominal_grid_xy(self):
         """This function returns xys for the grid"""
+        grid_height = self.grid_spacing * (self.n_rows - 1)
         grid_width = self.grid_spacing * (self.n_cols - 1)
+        
         row_positions = torch.linspace(
-            0, self.grid_spacing * (self.n_rows - 1), self.n_rows
+            -grid_height / 2, grid_height / 2, self.n_rows
         )
         col_positions = torch.linspace(-grid_width / 2, grid_width / 2, self.n_cols)
         xs, ys = torch.meshgrid(row_positions, col_positions, indexing="ij")
@@ -742,7 +747,7 @@ class BlockTileEnv(BaseEnv):
         gripper_positions = self.get_grasp_pose().p
 
         # Make a tensor of where the source position is above the target position within an xy margin of 0.25 * grid_spacing
-        xy_cutoff = 0.25 * self.grid_spacing
+        xy_cutoff = 0.4 * self.grid_spacing
         z_lower = self.tile_height
         z_upper = self.tile_height + self.block_half_size + 0.1 * self.block_half_size
 
@@ -760,53 +765,21 @@ class BlockTileEnv(BaseEnv):
             "success": xy_inside & z_inside & grasp_high,
         }
 
-    # def compute_sparse_reward(self, obs, action, info):
-    #     # Constant negative reward for each step to encourage quick completion sparse style
-    #     return -1 * torch.ones_like(super().compute_sparse_reward(obs, action, info))
+    def _get_obs_extra(self, info: Optional[Dict] = None):
+        # Add the gripper pose as XYZ and euler angles
+        gripper_pose = self.get_grasp_pose()
+        gripper_xyz = gripper_pose.p
+        gripper_rotmat = ms_rot.quaternion_to_matrix(gripper_pose.q)
+        gripper_euler = ms_rot.matrix_to_euler_angles(gripper_rotmat, "XYZ")
+        gripper_open = self.agent.robot.qpos[..., -1:] > 0.03
+        state = torch.cat([gripper_xyz, gripper_euler, gripper_open], dim=-1)
 
-    def get_source_obss(self):
-        trimesh_boxes = []
-
-        # For each env make a trimesh box around the source block
-        for i in range(self.block_tile_sideboard.num_envs):
-            block_color = self.source_color[i]
-            block = self.block_tile_sideboard.blocks[block_color]
-            block_pose = block.pose[i]
-            extents = np.array([block.half_size * 2] * 3)
-
-            # Extract transformation matrix
-            source_block_transform = block_pose.to_transformation_matrix()
-
-            box = trimesh.creation.box(
-                extents=extents,
-                transform=source_block_transform.numpy(),
-            )
-            trimesh_boxes.append(box)
-
-        return trimesh_boxes
-
-    def get_target_obss(self):
-        trimesh_boxes = []
-
-        # For each env make a trimesh box around the target tile
-        for i in range(self.block_tile_sideboard.num_envs):
-            tile_color = self.target_color[i]
-            tile = self.block_tile_sideboard.tiles[tile_color]
-            tile_pose = tile.pose[i]
-            extents = np.array(
-                [tile.half_sizes[0] * 2, tile.half_sizes[1] * 2, tile.half_sizes[2] * 2]
-            )
-
-            # Extract transformation matrix
-            target_tile_transform = tile_pose.to_transformation_matrix()
-
-            box = trimesh.creation.box(
-                extents=extents,
-                transform=target_tile_transform.numpy(),
-            )
-            trimesh_boxes.append(box)
-
-        return trimesh_boxes
+        return {
+            # "grasy_xyz": gripper_xyz,
+            # "gripper_euler": gripper_euler,
+            # "gripper_open": gripper_open,
+            "state": state,
+        }
 
     def get_grasp_pose(self) -> ms.Pose:
         gripper_pose = self.agent.tcp.pose
@@ -958,8 +931,8 @@ class BlockTileEnv(BaseEnv):
         position_delta_mag = torch.norm(position_delta, dim=-1, keepdim=True)
         axis_angle_mag = torch.norm(axis_angle, dim=-1, keepdim=True)
 
-        position_delta_unit = position_delta / (position_delta_mag + 1e-3)
-        axis_angle_unit = axis_angle / (axis_angle_mag + 1e-3)
+        position_delta_unit = position_delta / (position_delta_mag + 1e-6)
+        axis_angle_unit = axis_angle / (axis_angle_mag + 1e-6)
 
         position_delta_clamped_mag = torch.clamp(
             position_delta_mag, max=max_translation
@@ -967,7 +940,11 @@ class BlockTileEnv(BaseEnv):
         axis_angle_clamped_mag = torch.clamp(axis_angle_mag, max=max_rotation)
 
         position_delta_clamped = position_delta_unit * position_delta_clamped_mag
-        axis_angle_clamped = axis_angle_unit * axis_angle_clamped_mag
+        # Rotations are negated for some reason
+        axis_angle_clamped = -axis_angle_unit * axis_angle_clamped_mag
+        # Convert the axis angle to euler angles
+        rotmats = ms_rot.axis_angle_to_matrix(axis_angle_clamped)
+        euler_angles = ms_rot.matrix_to_euler_angles(rotmats, "XYZ")
 
         action = torch.empty(
             self.block_tile_sideboard.num_envs,
@@ -976,7 +953,7 @@ class BlockTileEnv(BaseEnv):
             device=position_delta.device,
         )
         action[:, :3] = position_delta_clamped
-        action[:, 3:6] = -axis_angle_clamped  # Rotations are negated for some reason
+        action[:, 3:6] = euler_angles
         action[:, 6] = 0
 
         return action
@@ -1090,7 +1067,7 @@ class BlockTileEnv(BaseEnv):
         )
         # Add to the y (idk why)
         world_frame_goal_pose.p[..., 1] += 0.01
-        world_frame_source_pose = self.indexer.get_source_pose()
+        world_frame_source_pose = self.get_grasp_pose()
 
         action = self.pose_to_pose_action(
             world_frame_source_pose, world_frame_goal_pose, max_translation=0.1
@@ -1172,7 +1149,7 @@ class BlockTileEnv(BaseEnv):
         grasp_over_target = self.check_grasp_over_target()
         is_grasping = self.check_grasped()
 
-        source_over_target = self.check_source_over_target(xy_margin=0.2)
+        source_over_target = self.check_source_over_target(xy_margin=1.0)
         source_low = self.indexer.get_source_pose().p[..., 2] < (
             self.tile_height + self.block_half_size + 0.01
         )

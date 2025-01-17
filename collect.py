@@ -43,8 +43,7 @@ def main(store_path, num_envs, n_trajectories):
     root = zarr.create_group(store=store_path, overwrite=True)
 
     def add_traj(
-        traj_qpos,
-        traj_qvel,
+        traj_states,
         traj_images,
         traj_actions,
         traj_rewards,
@@ -57,15 +56,10 @@ def main(store_path, num_envs, n_trajectories):
         group = root.create_group(name)
 
         # Create zarr arrays for each type of data
-        qpos_zarray = group.create_array(
-            "qpos", shape=traj_qpos.shape, dtype=traj_qpos.dtype
+        states_zarray = group.create_array(
+            "states", shape=traj_states.shape, dtype=traj_states.dtype
         )
-        qpos_zarray[...] = traj_qpos
-
-        qvel_zarray = group.create_array(
-            "qvel", shape=traj_qvel.shape, dtype=traj_qvel.dtype
-        )
-        qvel_zarray[...] = traj_qvel
+        states_zarray[...] = traj_states
 
         images_zarray = group.create_array(
             "images", shape=traj_images.shape, dtype=traj_images.dtype
@@ -96,8 +90,7 @@ def main(store_path, num_envs, n_trajectories):
         traj_buffer = [
             {
                 "traj_id": i,
-                "qpos": [],
-                "qvel": [],
+                "states": [],
                 "images": [],
                 "actions": [],
                 "rewards": [],
@@ -118,8 +111,7 @@ def main(store_path, num_envs, n_trajectories):
         while n_completed_trajs < n_trajectories:
             # Current step data
             image = obs["sensor_data"]["base_camera"]["rgb"]
-            qpos = obs["agent"]["qpos"]
-            qvel = obs["agent"]["qvel"]
+            state = obs["extra"]["state"]
 
             # Get expert action from environment
             expert_action, expert_state = env.unwrapped.get_expert_action(expert_state)
@@ -127,8 +119,7 @@ def main(store_path, num_envs, n_trajectories):
 
             # Append step data to each env's buffer
             for i in range(num_envs):
-                traj_buffer[i]["qpos"].append(qpos[i].detach().cpu().numpy())
-                traj_buffer[i]["qvel"].append(qvel[i].detach().cpu().numpy())
+                traj_buffer[i]["states"].append(state[i].detach().cpu().numpy())
                 traj_buffer[i]["images"].append(image[i].detach().cpu().numpy())
                 traj_buffer[i]["actions"].append(
                     expert_action[i].detach().cpu().numpy()
@@ -141,8 +132,7 @@ def main(store_path, num_envs, n_trajectories):
 
             if torch.sum(reset_mask) > 0:
                 # For those done envs, handle final data + store the trajectory
-                final_qpos = obs["agent"]["qpos"].detach().cpu().numpy()
-                final_qvel = obs["agent"]["qvel"].detach().cpu().numpy()
+                final_state = obs["extra"]["state"].detach().cpu().numpy()
                 final_img = (
                     obs["sensor_data"]["base_camera"]["rgb"].detach().cpu().numpy()
                 )
@@ -156,16 +146,14 @@ def main(store_path, num_envs, n_trajectories):
                     if (not truncated[i_int]) and (traj_id < n_trajectories):
                         # Add final step data (except we don't add a "final" action,
                         # to match the original collect.py style)
-                        qpos_list = traj_buffer[i_int]["qpos"] + [final_qpos[i_int]]
-                        qvel_list = traj_buffer[i_int]["qvel"] + [final_qvel[i_int]]
+                        state_list = traj_buffer[i_int]["states"] + [final_state[i_int]]
                         img_list = traj_buffer[i_int]["images"] + [final_img[i_int]]
                         action_list = traj_buffer[i_int]["actions"]
                         reward_list = traj_buffer[i_int]["rewards"] + [
                             final_reward[i_int]
                         ]
 
-                        traj_qpos = np.stack(qpos_list, axis=0)
-                        traj_qvel = np.stack(qvel_list, axis=0)
+                        traj_states = np.stack(state_list, axis=0)
                         traj_images = np.stack(img_list, axis=0)
                         traj_actions = np.stack(action_list, axis=0)
                         traj_rewards = np.stack(reward_list, axis=0)
@@ -177,8 +165,7 @@ def main(store_path, num_envs, n_trajectories):
                         n_digits = len(str(n_trajectories))
                         traj_name = f"traj_{traj_id:0{n_digits}d}"
                         add_traj(
-                            traj_qpos,
-                            traj_qvel,
+                            traj_states,
                             traj_images,
                             traj_actions,
                             traj_rewards,
@@ -199,8 +186,7 @@ def main(store_path, num_envs, n_trajectories):
                     # Reset the buffer for this env
                     traj_buffer[i_int] = {
                         "traj_id": new_traj_id,
-                        "qpos": [],
-                        "qvel": [],
+                        "states": [],
                         "images": [],
                         "actions": [],
                         "rewards": [],
@@ -215,6 +201,24 @@ def main(store_path, num_envs, n_trajectories):
 
     # Start data collection
     collect_trajectories()
+
+    # Now that we have all the actions, we can add the 1st and 99th quantile to the root group
+    all_actions_list = []
+    for traj_name in root.group_keys():
+        actions = root[traj_name]["actions"][:]
+        all_actions_list.append(actions)
+
+    all_actions = np.concatenate(all_actions_list, axis=0)
+    action_1st_quantile = np.quantile(all_actions, 0.01, axis=0)
+    action_99th_quantile = np.quantile(all_actions, 0.99, axis=0)
+    root.attrs["quantile_01"] = action_1st_quantile.tolist()
+    root.attrs["quantile_99"] = action_99th_quantile.tolist()
+
+    print(
+        f"Data collection complete: {n_trajectories} trajectories stored in {store_path}."
+    )
+    print(f"1st quantile of actions: {action_1st_quantile}")
+    print(f"99th quantile of actions: {action_99th_quantile}")
 
 
 if __name__ == "__main__":
