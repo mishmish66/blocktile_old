@@ -1,3 +1,5 @@
 __pycache__
 zdata
 rlds_builder/block_tile_rlds/data
+*.egg-info
+.tsv
