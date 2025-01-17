@@ -21,6 +21,8 @@ from mani_skill.utils.structs import Pose
 
 from distinct_colors import color_dict, color_map
 
+GRIPPER_OPEN = 0.5
+GRIPPER_CLOSE = -1.0
 
 def get_colors(n):
     # Get the smallest list of colors with more than n colors
@@ -1009,7 +1011,7 @@ class BlockTileEnv(BaseEnv):
         )
 
         action[:, 2] = z_error
-        action[:, 6] = 1
+        action[:, 6] = GRIPPER_OPEN
 
         return action
 
@@ -1020,7 +1022,7 @@ class BlockTileEnv(BaseEnv):
         world_frame_goal_pose.p[..., 2] += 0.25
 
         action = self.grasp_to_pose_action(world_frame_goal_pose)
-        action[:, 6] = 0.5
+        action[:, 6] = GRIPPER_OPEN
 
         return action
 
@@ -1030,7 +1032,7 @@ class BlockTileEnv(BaseEnv):
         world_frame_goal_pose = self.indexer.get_source_pose()
 
         action = self.grasp_to_pose_action(world_frame_goal_pose)
-        action[:, 6] = 0.5
+        action[:, 6] = GRIPPER_OPEN
 
         return action
 
@@ -1042,7 +1044,7 @@ class BlockTileEnv(BaseEnv):
             dtype=torch.float32,
             device=self.device,
         )
-        action[:, 6] = -1
+        action[:, 6] = GRIPPER_CLOSE
 
         return action
 
@@ -1059,7 +1061,7 @@ class BlockTileEnv(BaseEnv):
         # Set the z axis to move up
         action[:, 2] = 0.1
         # Set the gripper to close
-        action[:, 6] = -1
+        action[:, 6] = GRIPPER_CLOSE
 
         return action
 
@@ -1074,7 +1076,7 @@ class BlockTileEnv(BaseEnv):
         action = self.pose_to_pose_action(
             world_frame_source_pose, world_frame_goal_pose, max_translation=0.1
         )
-        action[:, 6] = -1
+        action[:, 6] = GRIPPER_CLOSE
 
         return action
 
@@ -1093,7 +1095,7 @@ class BlockTileEnv(BaseEnv):
         action = self.pose_to_pose_action(
             world_frame_source_pose, world_frame_goal_pose, max_translation=0.1
         )
-        action[:, 6] = -1
+        action[:, 6] = GRIPPER_CLOSE
 
         return action
 
@@ -1105,7 +1107,7 @@ class BlockTileEnv(BaseEnv):
             dtype=torch.float32,
             device=self.device,
         )
-        action[:, 6] = 1
+        action[:, 6] = GRIPPER_OPEN
 
         return action
 
@@ -1122,7 +1124,7 @@ class BlockTileEnv(BaseEnv):
         # Set the z axis to move up
         action[:, 2] = 0.1
         # Set the gripper to open
-        action[:, 6] = 1
+        action[:, 6] = GRIPPER_OPEN
 
         return action
 
