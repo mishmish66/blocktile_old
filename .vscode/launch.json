@@ -1,0 +1,24 @@
+{
+    // Use IntelliSense to learn about possible attributes.
+    // Hover to view descriptions of existing attributes.
+    // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
+    "version": "0.2.0",
+    "configurations": [
+        
+        {
+            "name": "collect with purple",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/collect.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--num_envs", "16",
+                "--n_trajectories", "32",
+                "--source_colors", "purple"
+            ],
+            "env": {
+                "CUDA_VISIBLE_DEVICES": "0"
+            }
+        }
+    ]
+}

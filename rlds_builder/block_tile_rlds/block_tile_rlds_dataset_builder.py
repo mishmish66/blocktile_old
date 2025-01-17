@@ -25,19 +25,19 @@ class Builder(tfds.core.GeneratorBasedBuilder):
     BUILDER_CONFIGS = [
         BlockTileRLDSConfig(name="all", description="All block and tile colors"),
         BlockTileRLDSConfig(
-            name="red_block_all_tiles",
-            description="Only red blocks all tiles",
-            block_colors=["red"],
+            name="purple_block_all_tiles",
+            description="Only purple blocks all tiles",
+            block_colors=["purple"],
         ),
         BlockTileRLDSConfig(
-            name="red_yellow_blocks_all_tiles",
-            description="Only red and yellow blocks all tiles",
-            block_colors=["red", "yellow"],
+            name="purple_orange_blocks_all_tiles",
+            description="Only purple and orange blocks all tiles",
+            block_colors=["purple", "orange"],
         ),
         BlockTileRLDSConfig(
-            name="red_yellow_green_blocks_all_tiles",
-            description="Only red, yellow, and green blocks all tiles",
-            block_colors=["red", "yellow", "green"],
+            name="purple_orange_cyan_blocks_all_tiles",
+            description="Only purple, orange, and cyan blocks all tiles",
+            block_colors=["purple", "orange", "cyan"],
         ),
     ]
 

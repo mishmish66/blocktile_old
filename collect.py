@@ -19,11 +19,19 @@ import block_tile
 @click.option(
     "--n_trajectories", default=4, help="Number of total trajectories to record."
 )
-def main(store_path, num_envs, n_trajectories):
+@click.option(
+    "--source_colors", default=[], help="Colors for source blocks."
+)
+def main(store_path, num_envs, n_trajectories, source_colors):
     """
     Collect demonstration trajectories from BlockTile-v0 using a built-in expert policy,
     storing data in a local Zarr store.
     """
+    
+    if len(source_colors) == 0:
+        source_colors = None
+    if isinstance(source_colors, str):
+        source_colors = [source_colors]
 
     # Initialize the environment with the user-specified number of parallel envs
     env = gym.make(
@@ -37,6 +45,7 @@ def main(store_path, num_envs, n_trajectories):
         n_empty=2,
         n_tile_only=2,
         reward_mode="sparse",
+        source_colors=source_colors,
     )
 
     # Create a zarr group

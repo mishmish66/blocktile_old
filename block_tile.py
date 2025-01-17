@@ -397,8 +397,8 @@ class BlockTileEnv(BaseEnv):
         *args,
         source_colors: Optional[Iterable[str]] = None,
         target_colors: Optional[Iterable[str]] = None,
-        block_colors: Iterable[str] = None,
-        tile_colors: Iterable[str] = None,
+        block_colors: Optional[Iterable[str]] = None,
+        tile_colors: Optional[Iterable[str]] = None,
         rows: int = 3,
         cols: int = 3,
         n_empty: int = 1,
@@ -486,10 +486,8 @@ class BlockTileEnv(BaseEnv):
         """This function returns xys for the grid"""
         grid_height = self.grid_spacing * (self.n_rows - 1)
         grid_width = self.grid_spacing * (self.n_cols - 1)
-        
-        row_positions = torch.linspace(
-            -grid_height / 2, grid_height / 2, self.n_rows
-        )
+
+        row_positions = torch.linspace(-grid_height / 2, grid_height / 2, self.n_rows)
         col_positions = torch.linspace(-grid_width / 2, grid_width / 2, self.n_cols)
         xs, ys = torch.meshgrid(row_positions, col_positions, indexing="ij")
 
