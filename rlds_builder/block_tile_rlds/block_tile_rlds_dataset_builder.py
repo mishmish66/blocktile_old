@@ -70,7 +70,16 @@ class Builder(tfds.core.GeneratorBasedBuilder):
                     ),
                     "episode_metadata": tfds.features.FeaturesDict(
                         {
-                            # Add any episode-level metadata here if desired
+                            # "action_normalization": tfds.features.FeaturesDict(
+                            #     {
+                            #         "quantile_01": tfds.features.Tensor(
+                            #             shape=(7,), dtype=np.float32
+                            #         ),
+                            #         "quantile_99": tfds.features.Tensor(
+                            #             shape=(7,), dtype=np.float32
+                            #         ),
+                            #     }
+                            # )
                         }
                     ),
                 }
@@ -88,6 +97,9 @@ class Builder(tfds.core.GeneratorBasedBuilder):
         return {
             "train": self._generate_examples(all_keys, dl_manager.manual_dir),
         }
+
+    def get_default_builder_config(self):
+        return super().get_default_builder_config()
 
     def _generate_examples(self, keylist, zarr_root_path):
         """Yields examples (key, example) from the dataset."""
@@ -121,7 +133,8 @@ class Builder(tfds.core.GeneratorBasedBuilder):
                             "state": states[t],
                         },
                         "action": (
-                            normalize_action(actions[t])
+                            # normalize_action(actions[t])
+                            actions[t]
                             if t < timesteps - 1
                             else np.zeros_like(actions[0])
                             # Dummy action for the last step
@@ -138,7 +151,10 @@ class Builder(tfds.core.GeneratorBasedBuilder):
             return key, {
                 "steps": episode,
                 "episode_metadata": {
-                    # "language_instruction": language_instruction,
+                    # "action_normalization": {
+                    #     "quantile_01": quantile_01,
+                    #     "quantile_99": quantile_99,
+                    # },
                 },
             }
 
