@@ -392,6 +392,10 @@ class BlockTileEnv(BaseEnv):
 
     grid_spacing = 0.075
 
+    @property
+    def _default_sim_config(self):
+        return ms.SimConfig(control_freq=5)
+
     def __init__(
         self,
         *args,
